@@ -15,12 +15,25 @@ export interface Env {
   DB: D1Database;
   CRAWL: Workflow;
   USER_AGENT: string;
-  PROBE_BATCH?: string;   // jumlah host per step (default 8)
-  STAGGER_SEC?: string;   // jeda antar-domain saat cron (default 30)
-  ADMIN_TOKEN?: string;   // secret: wrangler secret put ADMIN_TOKEN
+  PROBE_BATCH?: string;        // jumlah host per instance probe (default 5)
+  STAGGER_SEC?: string;        // jeda antar-domain saat cron (default 60)
+  ADMIN_TOKEN?: string;        // secret: wrangler secret put ADMIN_TOKEN
+  CERTSPOTTER_TOKEN?: string;  // secret opsional: API key CertSpotter (kuota lebih besar)
 }
 
-type Params = { domain: string; delaySec?: number };
+/**
+ * Satu kelas Workflow, dua mode:
+ * - "domain" (default): enumerasi subdomain lalu fan-out ke instance "probe".
+ * - "probe": memeriksa beberapa host saja. Dipecah begini karena batas subrequest Workers
+ *   (50 di paket Free) berlaku per instance, bukan per step.
+ */
+type Params = {
+  domain: string;
+  delaySec?: number;
+  mode?: "domain" | "probe";
+  hosts?: string[];
+  runId?: string;
+};
 
 type Probe = {
   host: string;
@@ -42,12 +55,20 @@ const HOST_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,
 
 export class PtkinCrawl extends WorkflowEntrypoint<Env, Params> {
   async run(event: WorkflowEvent<Params>, step: WorkflowStep) {
-    const { domain, delaySec = 0 } = event.payload;
+    if (event.payload.delaySec && event.payload.delaySec > 0) {
+      await step.sleep("stagger", event.payload.delaySec * 1000);
+    }
+    return event.payload.mode === "probe"
+      ? this.runProbe(event, step)
+      : this.runDomain(event, step);
+  }
+
+  // ------------------------------------------------ mode domain
+  private async runDomain(event: WorkflowEvent<Params>, step: WorkflowStep) {
+    const { domain } = event.payload;
     const runId = event.instanceId;
     const ua = this.env.USER_AGENT;
-    const batchSize = Math.max(1, Number(this.env.PROBE_BATCH ?? 8));
-
-    if (delaySec > 0) await step.sleep("stagger", delaySec * 1000);
+    const batchSize = Math.max(1, Math.min(8, Number(this.env.PROBE_BATCH ?? 5)));
 
     await step.do("start", async () => {
       await this.env.DB.batch([
@@ -64,36 +85,42 @@ export class PtkinCrawl extends WorkflowEntrypoint<Env, Params> {
     const rootOk = await step.do("cek-domain-utama", async () => (await resolve(domain)).resolves);
     if (!rootOk) {
       await step.do("tandai-tidak-resolve", async () => {
-        await this.finish(runId, domain, "gagal", "domain_tidak_resolve", 0, 0, null, "domain utama tidak resolve");
+        await this.markRun(runId, domain, "gagal", "domain_tidak_resolve", "domain utama tidak resolve");
       });
       return { domain, status: "domain_tidak_resolve" };
     }
 
-    // 2. Enumerasi subdomain dari CT log
-    let enumResult: { source: string; hosts: string[] };
+    // 2. Enumerasi subdomain (semua level, termasuk sub-subdomain) dari CT log
+    let enumResult: { source: string; hosts: string[]; note: string | null };
     try {
       enumResult = await step.do(
         "enumerasi-ct",
-        { retries: { limit: 4, delay: "1 minute", backoff: "exponential" }, timeout: "3 minutes" },
+        { retries: { limit: 4, delay: "1 minute", backoff: "exponential" }, timeout: "4 minutes" },
         async () => {
+          let note: string | null = null;
           let source = "crt.sh";
-          let names = await fromCrtSh(domain, ua).catch(() => null);
+          let names: Set<string> | null = null;
+          try {
+            names = await fromCrtSh(domain, ua);
+          } catch (e) {
+            note = `crt.sh: ${String(e).slice(0, 120)}`;
+          }
           if (!names || names.size === 0) {
             source = "certspotter";
-            names = await fromCertSpotter(domain, ua);
+            names = await fromCertSpotter(domain, ua, this.env.CERTSPOTTER_TOKEN);
           }
           names.add(domain);
           names.add(`www.${domain}`);
-          return { source, hosts: [...names].sort() };
+          return { source, hosts: [...names].sort(), note };
         }
       );
     } catch (e) {
       await step.do("tandai-gagal-enumerasi", async () => {
-        await this.finish(runId, domain, "gagal", `gagal: ${String(e).slice(0, 200)}`, 0, 0, null, String(e));
+        await this.markRun(runId, domain, "gagal", `gagal: ${String(e).slice(0, 200)}`, String(e));
       });
       return { domain, status: "gagal" };
     }
-    const { source, hosts } = enumResult;
+    const { source, hosts, note } = enumResult;
 
     // 3. Simpan host yang ditemukan
     await step.do("simpan-temuan", async () => {
@@ -105,61 +132,88 @@ export class PtkinCrawl extends WorkflowEntrypoint<Env, Params> {
         ).bind(h, domain, source, t, t)
       );
       for (let i = 0; i < stmts.length; i += 100) await this.env.DB.batch(stmts.slice(i, i + 100));
+      await this.env.DB.prepare(
+        "UPDATE scan_run SET found = ?, probed = 0, alive = 0, source = ?, error = ? WHERE id = ?"
+      ).bind(hosts.length, source, note, runId).run();
     });
 
-    // 4. Probe bertahap (beberapa host per step agar tidak melewati batas subrequest)
-    let alive = 0;
-    let redirectTo: string | null = null;
-    for (let i = 0; i < hosts.length; i += batchSize) {
-      const chunk = hosts.slice(i, i + batchSize);
-      const r = await step.do(
-        `probe-${i}`,
-        { retries: { limit: 2, delay: "15 seconds" }, timeout: "5 minutes" },
-        async () => {
-          const results = await mapLimit(chunk, 4, (h) => probeHost(h, ua));
-          const t = now();
-          await this.env.DB.batch(
-            results.map((p) =>
-              this.env.DB.prepare(
-                `UPDATE subdomain SET resolves=?, ip=?, cname=?, internal_ip=?, http_status=?, final_url=?,
-                 title=?, server=?, app_guess=?, last_checked=? WHERE host=?`
-              ).bind(p.resolves, p.ip, p.cname, p.internal_ip, p.http_status, p.final_url,
-                     p.title, p.server, p.app_guess, t, p.host)
-            )
-          );
-          // deteksi domain utama dialihkan ke domain lain (mis. setelah alih status)
-          let redir: string | null = null;
-          for (const p of results) {
-            if ((p.host === domain || p.host === `www.${domain}`) && p.final_url) {
-              const fh = safeHost(p.final_url);
-              if (fh && fh !== domain && !fh.endsWith(`.${domain}`)) redir = fh;
-            }
-          }
-          return { alive: results.filter((p) => p.http_status > 0).length, redir };
-        }
-      );
-      alive += r.alive;
-      if (r.redir) redirectTo = r.redir;
+    // 4. Fan-out: satu instance "probe" per beberapa host, dengan jeda kecil agar server kampus tidak dibanjiri
+    const chunks: string[][] = [];
+    for (let i = 0; i < hosts.length; i += batchSize) chunks.push(hosts.slice(i, i + batchSize));
+    for (let c = 0; c < chunks.length; c += 100) {
+      await step.do(`fanout-${c}`, async () => {
+        await this.env.CRAWL.createBatch(
+          chunks.slice(c, c + 100).map((hs, j) => ({
+            id: `${runId}-p${c + j}`.slice(0, 100),
+            params: { mode: "probe", domain, hosts: hs, runId, delaySec: (c + j) * 3 } satisfies Params,
+          }))
+        );
+      });
     }
 
-    await step.do("selesai", async () => {
-      await this.finish(runId, domain, "selesai", "selesai", hosts.length, alive, redirectTo, null, source);
-    });
-
-    return { domain, found: hosts.length, alive, source };
+    return { domain, found: hosts.length, probeInstances: chunks.length, source };
   }
 
-  private async finish(
-    runId: string, domain: string, runStatus: string, ptkinStatus: string,
-    found: number, alive: number, redirectTo: string | null, error: string | null, source: string | null = null
-  ) {
+  // ------------------------------------------------ mode probe
+  private async runProbe(event: WorkflowEvent<Params>, step: WorkflowStep) {
+    const { domain, hosts = [], runId = "" } = event.payload;
+    const ua = this.env.USER_AGENT;
+
+    const r = await step.do(
+      "probe",
+      { retries: { limit: 2, delay: "30 seconds" }, timeout: "5 minutes" },
+      async () => {
+        const results = await mapLimit(hosts, 3, (h) => probeHost(h, ua));
+        const t = now();
+        await this.env.DB.batch(
+          results.map((p) =>
+            this.env.DB.prepare(
+              `UPDATE subdomain SET resolves=?, ip=?, cname=?, internal_ip=?, http_status=?, final_url=?,
+               title=?, server=?, app_guess=?, last_checked=? WHERE host=?`
+            ).bind(p.resolves, p.ip, p.cname, p.internal_ip, p.http_status, p.final_url,
+                   p.title, p.server, p.app_guess, t, p.host)
+          )
+        );
+        let redir: string | null = null;
+        for (const p of results) {
+          if ((p.host === domain || p.host === `www.${domain}`) && p.final_url) {
+            const fh = safeHost(p.final_url);
+            if (fh && fh !== domain && !fh.endsWith(`.${domain}`)) redir = fh;
+          }
+        }
+        return { alive: results.filter((p) => p.http_status > 0).length, redir };
+      }
+    );
+
+    // Catat progres; instance probe terakhir menandai scan selesai.
+    await step.do("catat-progres", async () => {
+      const t = now();
+      const stmts = [
+        this.env.DB.prepare("UPDATE scan_run SET probed = probed + ?, alive = alive + ? WHERE id = ?")
+          .bind(hosts.length, r.alive, runId),
+        this.env.DB.prepare(
+          `UPDATE scan_run SET status = 'selesai', finished_at = ?
+            WHERE id = ? AND status = 'berjalan' AND probed >= found`
+        ).bind(t, runId),
+        this.env.DB.prepare(
+          `UPDATE ptkin SET last_status = 'selesai'
+            WHERE domain = ? AND EXISTS (SELECT 1 FROM scan_run WHERE id = ? AND status = 'selesai')`
+        ).bind(domain, runId),
+      ];
+      if (r.redir) {
+        stmts.push(this.env.DB.prepare("UPDATE ptkin SET redirect_to = ? WHERE domain = ?").bind(r.redir, domain));
+      }
+      await this.env.DB.batch(stmts);
+    });
+
+    return { domain, probed: hosts.length, alive: r.alive };
+  }
+
+  private async markRun(runId: string, domain: string, runStatus: string, ptkinStatus: string, error: string | null) {
     await this.env.DB.batch([
-      this.env.DB.prepare(
-        "UPDATE scan_run SET finished_at=?, status=?, found=?, alive=?, error=?, source=? WHERE id=?"
-      ).bind(now(), runStatus, found, alive, error, source, runId),
-      this.env.DB.prepare(
-        "UPDATE ptkin SET last_status=?, redirect_to=COALESCE(?, redirect_to) WHERE domain=?"
-      ).bind(ptkinStatus, redirectTo, domain),
+      this.env.DB.prepare("UPDATE scan_run SET finished_at=?, status=?, error=? WHERE id=?")
+        .bind(now(), runStatus, error, runId),
+      this.env.DB.prepare("UPDATE ptkin SET last_status=? WHERE domain=?").bind(ptkinStatus, domain),
     ]);
   }
 }
@@ -184,12 +238,14 @@ async function fromCrtSh(domain: string, ua: string): Promise<Set<string>> {
   return cleanNames(rows.flatMap((r) => r.name_value.split("\n")), domain);
 }
 
-async function fromCertSpotter(domain: string, ua: string): Promise<Set<string>> {
+async function fromCertSpotter(domain: string, ua: string, token?: string): Promise<Set<string>> {
   const all: string[] = [];
   let after = "";
-  for (let page = 0; page < 5; page++) {
+  const headers: Record<string, string> = { "User-Agent": ua };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  for (let page = 0; page < 10; page++) {
     const url = `https://api.certspotter.com/v1/issuances?domain=${domain}&include_subdomains=true&expand=dns_names${after ? `&after=${after}` : ""}`;
-    const res = await fetch(url, { headers: { "User-Agent": ua }, signal: AbortSignal.timeout(30_000) });
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
     if (!res.ok) throw new Error(`certspotter HTTP ${res.status}`);
     const rows = await res.json<{ id: string; dns_names: string[] }[]>();
     if (!rows.length) break;
@@ -332,7 +388,7 @@ export default {
 
   // Cron mingguan: semua PTKIN aktif, dijalankan bertahap
   async scheduled(_ctrl: ScheduledController, env: Env): Promise<void> {
-    const stagger = Number(env.STAGGER_SEC ?? 30);
+    const stagger = Number(env.STAGGER_SEC ?? 60);
     const { results } = await env.DB.prepare(
       "SELECT domain FROM ptkin WHERE aktif = 1 ORDER BY domain"
     ).all<{ domain: string }>();

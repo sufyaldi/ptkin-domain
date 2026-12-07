@@ -7,7 +7,7 @@ type Env = { DB: D1Database; CRAWL: Workflow; ADMIN_TOKEN?: string };
 
 type PtkinRow = {
   domain: string; nama: string; jenis: string; provinsi: string | null; aktif: number;
-  last_scan_at: string | null; last_status: string | null; redirect_to: string | null;
+  last_scan_at: string | null; last_status: string | null; redirect_to: string | null; catatan?: string | null;
   total: number; hidup: number; ojs: number;
 };
 type SubRow = {
@@ -143,6 +143,7 @@ async function pageDetail(env: Env, domain: string, url: URL) {
 <h1>${esc(p.nama)}</h1>
 <p class="muted">${esc(p.jenis)} · ${esc(p.provinsi ?? "–")} · <a href="https://${esc(p.domain)}" target="_blank" rel="noreferrer">${esc(p.domain)}</a>
 ${p.redirect_to ? ` · <span class="pill warn">dialihkan ke ${esc(p.redirect_to)}</span>` : ""}</p>
+${p.catatan ? `<p class="small muted">${esc(p.catatan)}</p>` : ""}
 <div class="row"><span class="small muted">Scan terakhir: ${fmt(p.last_scan_at)}</span> ${statusPill(p.last_status)}
 <details class="admin"><summary class="small">Admin: scan ulang</summary>
 <form method="post" action="/api/scan" class="row"><input type="hidden" name="domain" value="${esc(p.domain)}">

@@ -72,7 +72,7 @@ UPDATE ptkin SET aktif = 0 WHERE domain = 'domainlama.ac.id';
 ```bash
 npm install
 npm run dev          # migrasi D1 lokal + wrangler dev (http://localhost:8787)
-# picu cron lokal:  curl "http://localhost:8787/__scheduled?cron=0+18+*+*+0"
+# picu cron lokal:  curl "http://localhost:8787/__scheduled?cron=0+18+*+*+SUN"
 ```
 
 Penyesuaian: `PROBE_BATCH` (host per step Workflow, default 8) dan `STAGGER_SEC` di `wrangler.json`;

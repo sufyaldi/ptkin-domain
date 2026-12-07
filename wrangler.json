@@ -10,7 +10,7 @@
 	"workers_dev": true,
 
 	// Minggu 18:00 UTC = Senin 02:00 WITA
-	"triggers": { "crons": ["0 18 * * 0"] },
+	"triggers": { "crons": ["0 18 * * SUN"] },
 
 	"workflows": [
 		{ "name": "ptkin-crawl", "binding": "CRAWL", "class_name": "PtkinCrawl" }
@@ -27,8 +27,8 @@
 
 	"vars": {
 		"USER_AGENT": "PTKIN-Inventory/1.0 (+https://iainpare.ac.id; inventaris domain PTKIN, pengumpulan pasif)",
-		"PROBE_BATCH": "8",
-		"STAGGER_SEC": "30"
+		"PROBE_BATCH": "5",
+		"STAGGER_SEC": "60"
 	},
 
 	"observability": { "enabled": true }
