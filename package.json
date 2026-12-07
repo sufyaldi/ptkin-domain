@@ -1,6 +1,6 @@
 {
 	"name": "ptkin-domain",
-	"description": "Cloudflare's native serverless SQL database.",
+	"description": "Inventaris domain & subdomain PTKIN (crawler Workers + Workflows + D1)",
 	"cloudflare": {
 		"label": "Worker + D1 Database",
 		"products": [
@@ -24,8 +24,8 @@
 		"cf-typegen": "wrangler types",
 		"check": "tsc && wrangler deploy --dry-run",
 		"deploy": "wrangler deploy",
-		"dev": "pnpm seedLocalD1 && wrangler dev",
+		"dev": "wrangler d1 migrations apply DB --local && wrangler dev --test-scheduled",
 		"predeploy": "wrangler d1 migrations apply DB --remote",
-		"seedLocalD1": "wrangler d1 migrations apply DB --local"
+		"scan": "wrangler workflows trigger ptkin-crawl"
 	}
 }

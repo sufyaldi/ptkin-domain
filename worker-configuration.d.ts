@@ -3,6 +3,11 @@
 // Runtime types generated with workerd@1.20260921.1 2025-10-08 
 interface __BaseEnv_Env {
 	DB: D1Database;
+	CRAWL: Workflow<Parameters<import("./src/index").PtkinCrawl['run']>[0]['payload']>;
+	USER_AGENT: string;
+	PROBE_BATCH: string;
+	STAGGER_SEC: string;
+	ADMIN_TOKEN?: string;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

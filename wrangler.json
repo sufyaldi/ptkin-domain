@@ -1,16 +1,35 @@
 {
-	"compatibility_date": "2025-10-08",
-	"main": "src/index.ts",
+	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "ptkin-domain",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-10-08",
+	"compatibility_flags": ["nodejs_compat"],
 	"upload_source_maps": true,
+
+	// Portal publik di https://ptkin-domain.langkof.workers.dev
+	"workers_dev": true,
+
+	// Minggu 18:00 UTC = Senin 02:00 WITA
+	"triggers": { "crons": ["0 18 * * 0"] },
+
+	"workflows": [
+		{ "name": "ptkin-crawl", "binding": "CRAWL", "class_name": "PtkinCrawl" }
+	],
+
 	"d1_databases": [
 		{
 			"binding": "DB",
 			"database_id": "d2ce9dc0-c42f-4c27-8646-7f9ae51efda2",
-			"database_name": "d1-template-database"
+			"database_name": "d1-template-database",
+			"migrations_dir": "migrations"
 		}
 	],
-	"observability": {
-		"enabled": true
-	}
+
+	"vars": {
+		"USER_AGENT": "PTKIN-Inventory/1.0 (+https://iainpare.ac.id; inventaris domain PTKIN, pengumpulan pasif)",
+		"PROBE_BATCH": "8",
+		"STAGGER_SEC": "30"
+	},
+
+	"observability": { "enabled": true }
 }
