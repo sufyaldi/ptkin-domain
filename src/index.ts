@@ -97,30 +97,39 @@ export class PtkinCrawl extends WorkflowEntrypoint<Env, Params> {
         "enumerasi-ct",
         { retries: { limit: 5, delay: "2 minutes", backoff: "exponential" }, timeout: "5 minutes" },
         async () => {
-          // crt.sh sering 502/503: coba 3x, lalu gabungkan dengan CertSpotter.
+          // Gabungkan banyak sumber pasif. CT log saja tidak cukup: kampus yang memakai
+          // sertifikat wildcard (*.domain) tidak menampakkan nama subdomain di CT log.
           const errs: string[] = [];
           const names = new Set<string>();
           const used: string[] = [];
-          for (let i = 0; i < 3; i++) {
+          const collect = async (label: string, fn: () => Promise<Set<string>>) => {
             try {
-              (await fromCrtSh(domain, ua)).forEach((n) => names.add(n));
-              used.push("crt.sh");
-              break;
+              const got = await fn();
+              got.forEach((n) => names.add(n));
+              used.push(`${label}:${got.size}`);
             } catch (e) {
-              errs.push(`crt.sh: ${String(e).slice(0, 80)}`);
-              await new Promise((r) => setTimeout(r, 15_000));
+              errs.push(`${label}: ${String(e).slice(0, 80)}`);
             }
-          }
-          try {
-            (await fromCertSpotter(domain, ua, this.env.CERTSPOTTER_TOKEN)).forEach((n) => names.add(n));
-            used.push("certspotter");
-          } catch (e) {
-            errs.push(`certspotter: ${String(e).slice(0, 80)}`);
-          }
+          };
+          await collect("crt.sh", async () => {
+            let last: unknown;
+            for (let i = 0; i < 2; i++) {
+              try { return await fromCrtSh(domain, ua); } catch (e) { last = e; await new Promise((r) => setTimeout(r, 10_000)); }
+            }
+            throw last;
+          });
+          await Promise.all([
+            collect("certspotter", () => fromCertSpotter(domain, ua, this.env.CERTSPOTTER_TOKEN)),
+            collect("wayback", () => fromWayback(domain, ua)),
+            collect("otx", () => fromOtx(domain, ua)),
+            collect("anubis", () => fromAnubis(domain, ua)),
+            collect("hackertarget", () => fromHackerTarget(domain, ua)),
+            collect("homepage", () => fromHomepage(domain, ua)),
+          ]);
           // Hanya domain utama/www = hampir pasti kedua sumber gagal -> lempar agar step diulang (backoff).
           const meaningful = [...names].filter((n) => n !== domain && n !== `www.${domain}`);
           if (meaningful.length === 0) throw new Error(`CT log kosong/gagal: ${errs.join("; ") || "tidak ada hasil"}`);
-          const source = used.join("+");
+          const source = used.join(" ");
           const note = errs.length ? errs.join("; ") : null;
           names.add(domain);
           names.add(`www.${domain}`);
@@ -266,6 +275,50 @@ async function fromCertSpotter(domain: string, ua: string, token?: string): Prom
     after = rows[rows.length - 1].id;
   }
   return cleanNames(all, domain);
+}
+
+async function getText(url: string, ua: string, ms = 45_000) {
+  const res = await fetch(url, { headers: { "User-Agent": ua, accept: "*/*" }, signal: AbortSignal.timeout(ms) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
+function hostsInText(text: string, domain: string): Set<string> {
+  const esc = domain.replace(/[.-]/g, (c) => "\\" + c);
+  const re = new RegExp(`(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)*${esc}`, "gi");
+  return cleanNames(text.match(re) ?? [], domain);
+}
+
+// Wayback Machine CDX: host yang pernah diarsipkan (hanya kolom host, dibatasi agar ringan)
+async function fromWayback(domain: string, ua: string) {
+  const url = `https://web.archive.org/cdx/search/cdx?url=*.${domain}&fl=original&collapse=urlkey&limit=30000`;
+  return hostsInText(await getText(url, ua, 90_000), domain);
+}
+
+// AlienVault OTX passive DNS
+async function fromOtx(domain: string, ua: string) {
+  const t = await getText(`https://otx.alienvault.com/api/v1/indicators/domain/${domain}/passive_dns`, ua);
+  return hostsInText(t, domain);
+}
+
+async function fromAnubis(domain: string, ua: string) {
+  return hostsInText(await getText(`https://jldc.me/anubis/subdomains/${domain}`, ua), domain);
+}
+
+// HackerTarget (kuota gratis harian terbatas)
+async function fromHackerTarget(domain: string, ua: string) {
+  const t = await getText(`https://api.hackertarget.com/hostsearch/?q=${domain}`, ua);
+  if (/API count exceeded|error/i.test(t.slice(0, 100))) throw new Error(t.slice(0, 60));
+  return hostsInText(t, domain);
+}
+
+// Tautan di halaman depan kampus
+async function fromHomepage(domain: string, ua: string) {
+  const out = new Set<string>();
+  for (const u of [`https://${domain}/`, `https://www.${domain}/`]) {
+    try { hostsInText(await getText(u, ua, 20_000), domain).forEach((h) => out.add(h)); } catch { /* lanjut */ }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- DNS & HTTP
