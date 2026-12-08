@@ -95,20 +95,33 @@ export class PtkinCrawl extends WorkflowEntrypoint<Env, Params> {
     try {
       enumResult = await step.do(
         "enumerasi-ct",
-        { retries: { limit: 4, delay: "1 minute", backoff: "exponential" }, timeout: "4 minutes" },
+        { retries: { limit: 5, delay: "2 minutes", backoff: "exponential" }, timeout: "5 minutes" },
         async () => {
-          let note: string | null = null;
-          let source = "crt.sh";
-          let names: Set<string> | null = null;
+          // crt.sh sering 502/503: coba 3x, lalu gabungkan dengan CertSpotter.
+          const errs: string[] = [];
+          const names = new Set<string>();
+          const used: string[] = [];
+          for (let i = 0; i < 3; i++) {
+            try {
+              (await fromCrtSh(domain, ua)).forEach((n) => names.add(n));
+              used.push("crt.sh");
+              break;
+            } catch (e) {
+              errs.push(`crt.sh: ${String(e).slice(0, 80)}`);
+              await new Promise((r) => setTimeout(r, 15_000));
+            }
+          }
           try {
-            names = await fromCrtSh(domain, ua);
+            (await fromCertSpotter(domain, ua, this.env.CERTSPOTTER_TOKEN)).forEach((n) => names.add(n));
+            used.push("certspotter");
           } catch (e) {
-            note = `crt.sh: ${String(e).slice(0, 120)}`;
+            errs.push(`certspotter: ${String(e).slice(0, 80)}`);
           }
-          if (!names || names.size === 0) {
-            source = "certspotter";
-            names = await fromCertSpotter(domain, ua, this.env.CERTSPOTTER_TOKEN);
-          }
+          // Hanya domain utama/www = hampir pasti kedua sumber gagal -> lempar agar step diulang (backoff).
+          const meaningful = [...names].filter((n) => n !== domain && n !== `www.${domain}`);
+          if (meaningful.length === 0) throw new Error(`CT log kosong/gagal: ${errs.join("; ") || "tidak ada hasil"}`);
+          const source = used.join("+");
+          const note = errs.length ? errs.join("; ") : null;
           names.add(domain);
           names.add(`www.${domain}`);
           return { source, hosts: [...names].sort(), note };
